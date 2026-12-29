@@ -30,9 +30,10 @@ content-addressed cache, but Molot stops waiting for the rest of the graph.
 Set `IX_KEEP_GOING=yes` to keep traversing independent branches and report all
 failures plus nodes broken by failed dependencies.
 
-If a dependency download returns HTTP 404, `molot exec` exits with status 1:
-retrying the consumer cannot rebuild its missing input. Transport errors and
-server failures retain status 100 and Gorn's infrastructure retry behavior.
+If a dependency download returns HTTP 404 or the build command is missing
+or invalid, `molot exec` exits with status 1. Gorn completes the task.
+Transport errors, store failures and transient process creation errors
+such as resource exhaustion retain status 100 for infrastructure retries.
 
 Set `MOLOT_DUMP=1` to print the task JSON sent to Gorn.
 
@@ -148,7 +149,13 @@ Same JSON as `ix/pkgs/bin/assemble/as.go` consumes:
 
 ## Worker requirements
 
-Designed for stalix endpoints. Expected on `PATH`: `sh`, `tar`, `zstd`, `unzstd`, `minio-client`, `unshare`, `mount`, `mkdir`, `rm`, `mktemp`, `env`, `base64`, `printf`, `chmod`. Kernel must permit unprivileged user namespaces and overlayfs with `userxattr` (Linux 5.11+).
+Designed for stalix endpoints. The kernel must permit unprivileged user
+and network namespaces and overlayfs with `userxattr` (Linux 5.11+).
+Gorn uses `/bin/unshare` before Molot mounts the store overlay. For each
+offline command Molot creates fresh user and network namespaces directly
+and maps the worker's effective UID and GID to 0. Bare command names use
+the graph's `PATH` when supplied. This lets a BusyBox build run its input
+shell even when the overlay hides the host's BusyBox.
 
 The graph **must** be generated with `IX_FLAGS='stalix='` so IX omits the `confine`/`tmpfs` wrapping around build cmds. Nested user namespaces (molot's outer ns + confine's inner ns) hit EACCES when overlayfs whiteouts are created from the inner ns; stripping the wrap at graph-gen time sidesteps that. molot itself mounts tmpfs on `/ix/build` inside its ns so `${tmp}` paths still resolve.
 

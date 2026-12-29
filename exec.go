@@ -16,18 +16,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// InfraExitCode is the exit code molot exec uses when an infra phase
-// (namespace setup, dep fetch, output push) fails, except a missing
-// dependency (HTTP 404), which cannot be fixed by retrying the consumer. Paired with
-// `gorn ignite --retry-error 100` so gorn classifies this exit as
-// retriable, leaves the task on the queue, and skips writing the
-// canonical result.json — next dispatch re-runs from scratch. Any
-// other non-zero exit comes from the build script itself and stays
-// non-retriable.
+// InfraExitCode is paired with gorn ignite --retry-error. Reserve it
+// for worker failures where a new attempt may succeed. Missing inputs
+// and invalid build commands must finish the task.
 const InfraExitCode = 100
 
 type ExecTask struct {
@@ -67,8 +63,15 @@ func execMain(args []string) {
 			os.Exit(scriptExit)
 		}
 	}).Catch(func(exc *Exception) {
-		fmt.Fprintln(os.Stderr, "molot exec: infra (run):", exc.Error())
-		os.Exit(InfraExitCode)
+		code := runFailureExitCode(exc)
+
+		if code == InfraExitCode {
+			fmt.Fprintln(os.Stderr, "molot exec: infra (run):", exc.Error())
+		} else {
+			fmt.Fprintln(os.Stderr, "molot exec: cannot run build command:", exc.Error())
+		}
+
+		os.Exit(code)
 	})
 
 	Try(func() {
@@ -91,6 +94,19 @@ func fetchFailureExitCode(exc *Exception) int {
 
 	if errors.As(exc, &status) && status.Status == http.StatusNotFound {
 		return 1
+	}
+
+	return InfraExitCode
+}
+
+func runFailureExitCode(err error) int {
+	for _, cause := range []error{
+		exec.ErrNotFound, unix.ENOENT, unix.ENOTDIR, unix.ENOEXEC,
+		unix.EACCES, unix.ELOOP, unix.ENAMETOOLONG, unix.E2BIG,
+	} {
+		if errors.Is(err, cause) {
+			return 1
+		}
 	}
 
 	return InfraExitCode
@@ -190,17 +206,50 @@ func fetchDeps(store *storeClient, cwd string, ins []string) {
 	}
 }
 
-// runCmds runs the build cmds in sequence, returning the script exit
-// code. 0 = all succeeded. Non-zero = a cmd's own exit code (build
-// failure, propagated as-is). Throws on infra-style failures (cmd
-// binary missing, fork-exec error) so the caller's Try classifies it
-// as infra; ExitError shapes are treated as script exits.
+// exec.Command resolves a bare name against the worker's PATH before
+// cmd.Env is set. IX supplies its own sh and other tools in the inputs.
+func buildCommand(c Cmd) *exec.Cmd {
+	name := c.Args[0]
+	path, havePath := c.Env["PATH"]
+
+	if strings.ContainsRune(name, '/') || !havePath {
+		return exec.Command(name, c.Args[1:]...)
+	}
+
+	var failure error
+
+	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			dir = "."
+		}
+
+		p, err := exec.LookPath(dir + "/" + name)
+
+		if err == nil {
+			return &exec.Cmd{Path: p, Args: c.Args}
+		}
+
+		if failure == nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) {
+			failure = err
+		}
+	}
+
+	Throw(failure)
+	Throw(&exec.Error{Name: name, Err: exec.ErrNotFound})
+
+	return nil
+}
+
+// runCmds returns the first failing script's exit code. Spawn failures
+// are classified separately by runFailureExitCode.
 func runCmds(t ExecTask) int {
 	makeThrs := os.Getenv("MOLOT_CPUS")
 
 	for i, c := range t.Cmds {
-		if len(c.Args) == 0 {
-			ThrowFmt("cmd %d: empty args", i)
+		if len(c.Args) == 0 || c.Args[0] == "" {
+			fmt.Fprintf(os.Stderr, "molot exec: cmd %d: empty args\n", i)
+
+			return 1
 		}
 
 		fmt.Fprintf(os.Stderr, "molot exec: cmd %d/%d %v\n", i+1, len(t.Cmds), c.Args)
@@ -214,13 +263,18 @@ func runCmds(t ExecTask) int {
 			env = append(env, k+"="+v)
 		}
 
-		argv := c.Args
+		cmd := buildCommand(c)
 
 		if !t.Net {
-			argv = append([]string{"/bin/unshare", "-r", "-n"}, argv...)
+			// Equivalent to unshare -rn. The overlay may hide the
+			// worker's /bin/unshare while building BusyBox itself.
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
+				UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}},
+				GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
+			}
 		}
 
-		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Env = env
 		cmd.Stdin = strings.NewReader(c.Stdin)
 		cmd.Stdout = os.Stdout
