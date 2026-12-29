@@ -169,6 +169,7 @@ func setupNamespace(cwd string, t ExecTask) {
 	}
 
 	markOpaque(filepath.Join(upper, filepath.Base(t.OutDir)))
+	preserveSystemTools(ovl, "/ix/store", "/bin", filepath.Base(t.OutDir))
 
 	overlayOpts := fmt.Sprintf("lowerdir=/ix/store,upperdir=%s,workdir=%s,userxattr", upper, work)
 	Throw(unix.Mount("overlay", "/ix/store", "overlay", 0, overlayOpts))
@@ -181,6 +182,58 @@ func setupNamespace(cwd string, t ExecTask) {
 
 	Throw(os.MkdirAll("/dev/shm", 0755))
 	Throw(unix.Mount("tmpfs", "/dev/shm", "tmpfs", 0, ""))
+}
+
+// On IX, /bin resolves to a realm inside the store. Its symlinks can
+// point into the very package we're rebuilding. Keep those links working
+// for absolute paths (notably #!/bin/sh and #!/usr/bin/env) without
+// exposing old files in the new output or changing the installed realm.
+func preserveSystemTools(ovl, store, bin, packageDir string) {
+	out := filepath.Join(store, packageDir)
+	tools := filepath.Join(out, "bin")
+	info, err := os.Lstat(tools)
+
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+
+	Throw(err)
+
+	if !info.IsDir() {
+		return
+	}
+
+	realm := Throw2(filepath.EvalSymlinks(bin))
+	rel := Throw2(filepath.Rel(store, realm))
+
+	if !filepath.IsLocal(rel) || strings.HasPrefix(realm, out+"/") {
+		return
+	}
+
+	shadow := filepath.Join(ovl, "upper", rel)
+	saved := filepath.Join(ovl, "host-bin")
+	mounted := false
+
+	for _, entry := range Throw2(os.ReadDir(realm)) {
+		if entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+
+		target := Throw2(os.Readlink(filepath.Join(realm, entry.Name())))
+
+		if filepath.Dir(target) != tools {
+			continue
+		}
+
+		if !mounted {
+			Throw(os.MkdirAll(shadow, 0755))
+			Throw(os.Mkdir(saved, 0755))
+			Throw(unix.Mount(tools, saved, "", unix.MS_BIND, ""))
+			mounted = true
+		}
+
+		Throw(os.Symlink(filepath.Join(saved, filepath.Base(target)), filepath.Join(shadow, entry.Name())))
+	}
 }
 
 func markOpaque(p string) {

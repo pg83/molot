@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestRunCmdsPreservesScriptExitAndStops(t *testing.T) {
@@ -26,6 +28,69 @@ func TestRunCmdsPreservesScriptExitAndStops(t *testing.T) {
 
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("command after failure ran: %v", err)
+	}
+}
+
+func TestOverlayPreservesSystemTools(t *testing.T) {
+	root := os.Getenv("MOLOT_TEST_OVERLAY")
+
+	if root == "" {
+		cmd := exec.Command(Throw2(os.Executable()), "-test.run=^TestOverlayPreservesSystemTools$")
+		cmd.Env = []string{"MOLOT_TEST_OVERLAY=" + t.TempDir()}
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
+			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
+		}
+		log, err := cmd.CombinedOutput()
+
+		if errors.Is(err, syscall.EPERM) {
+			t.Skip("user/mount namespaces unavailable")
+		}
+
+		if err != nil {
+			t.Fatalf("overlay probe: %v\n%s", err, log)
+		}
+
+		return
+	}
+
+	Throw(unix.Mount("tmpfs", root, "tmpfs", 0, ""))
+	store := root + "/store"
+	bin := store + "/system/bin"
+	out := store + "/busybox"
+	upper := root + "/upper"
+
+	for _, path := range []string{bin, out + "/bin", upper, root + "/work"} {
+		Throw(os.MkdirAll(path, 0755))
+	}
+
+	Throw(os.Symlink(bin, root+"/bin"))
+	Throw(os.WriteFile(out+"/bin/busybox", []byte("installed"), 0755))
+	Throw(os.Symlink("busybox", out+"/bin/sh"))
+	Throw(os.Symlink(out+"/bin/sh", bin+"/sh"))
+	Throw(os.Symlink(out+"/bin/busybox", bin+"/other"))
+	Throw(os.Symlink("/unrelated", bin+"/unrelated"))
+	markOpaque(upper + "/busybox")
+	preserveSystemTools(root, store, root+"/bin", "busybox")
+	opts := "lowerdir=" + store + ",upperdir=" + upper + ",workdir=" + root + "/work,userxattr"
+	Throw(unix.Mount("overlay", store, "overlay", 0, opts))
+
+	if entries := Throw2(os.ReadDir(out)); len(entries) != 0 {
+		t.Fatalf("old package leaked into output: %v", entries)
+	}
+
+	Throw(os.Mkdir(out+"/bin", 0755))
+	Throw(os.WriteFile(out+"/bin/sh", []byte("incomplete"), 0644))
+
+	for _, name := range []string{"sh", "other"} {
+		if got := string(Throw2(os.ReadFile(root + "/bin/" + name))); got != "installed" {
+			t.Fatalf("system %s resolved to %q", name, got)
+		}
+	}
+
+	if got := Throw2(os.Readlink(bin + "/unrelated")); got != "/unrelated" {
+		t.Fatalf("unrelated link changed to %q", got)
 	}
 }
 

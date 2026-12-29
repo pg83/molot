@@ -154,8 +154,10 @@ and network namespaces and overlayfs with `userxattr` (Linux 5.11+).
 Gorn uses `/bin/unshare` before Molot mounts the store overlay. For each
 offline command Molot creates fresh user and network namespaces directly
 and maps the worker's effective UID and GID to 0. Bare command names use
-the graph's `PATH` when supplied. This lets a BusyBox build run its input
-shell even when the overlay hides the host's BusyBox.
+the graph's `PATH` when supplied. For absolute interpreter paths such as
+`#!/bin/sh`, Molot redirects the realm's links into the package being
+rebuilt to a private bind mount of its installed tools. The output
+directory still starts empty.
 
 The graph **must** be generated with `IX_FLAGS='stalix='` so IX omits the `confine`/`tmpfs` wrapping around build cmds. Nested user namespaces (molot's outer ns + confine's inner ns) hit EACCES when overlayfs whiteouts are created from the inner ns; stripping the wrap at graph-gen time sidesteps that. molot itself mounts tmpfs on `/ix/build` inside its ns so `${tmp}` paths still resolve.
 
